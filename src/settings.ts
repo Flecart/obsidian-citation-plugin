@@ -18,6 +18,8 @@ const CITATION_DATABASE_FORMAT_LABELS: Record<DatabaseType, string> = {
 export class CitationsPluginSettings {
   public citationExportPath: string;
   citationExportFormat: DatabaseType = 'csl-json';
+  /** More databases, one path or glob per line, merged after the main one. */
+  citationExportPathsExtra = '';
 
   literatureNoteTitleTemplate = '@{{citekey}}';
   literatureNoteFolder = 'Reading notes';
@@ -120,16 +122,39 @@ export class CitationSettingTab extends PluginSettingTab {
           input.setPlaceholder('/path/to/export.json'),
           'citationExportPath',
           (value) => {
-            this.checkCitationExportPath(value).then(
-              (success) =>
-                success &&
-                this.plugin
-                  .loadLibrary()
-                  .then(() => this.showCitationExportPathSuccess()),
-            );
+            this.checkCitationExportPath(value).then((success) => {
+              if (!success) return;
+              this.plugin.watchSources();
+              this.plugin
+                .loadLibrary()
+                .then(() => this.showCitationExportPathSuccess());
+            });
           },
         ),
       );
+
+    new Setting(containerEl)
+      .setName('Additional citation databases')
+      .setDesc(
+        'More libraries to search, one path or glob per line (e.g. posts/bib/*.bib), ' +
+          "relative to the vault root or absolute. The format follows each file's " +
+          'extension (.bib: BibLaTeX, .json: CSL-JSON). When a citekey appears in ' +
+          'several files, the main database above wins. Lines starting with # are ignored.',
+      )
+      .addTextArea((input) => {
+        input.inputEl.rows = 4;
+        input.inputEl.style.width = '100%';
+        this.buildValueInput(
+          input.setPlaceholder('posts/bib/*.bib'),
+          'citationExportPathsExtra',
+          () => {
+            this.plugin.watchSources();
+            this.plugin
+              .loadLibrary()
+              .then(() => this.showCitationExportPathSuccess());
+          },
+        );
+      });
 
     this.citationPathLoadingEl = containerEl.createEl('p', {
       cls: 'zoteroSettingCitationPathLoading d-none',

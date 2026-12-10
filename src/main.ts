@@ -15,7 +15,6 @@ import {
   TemplateDelegate as Template,
 } from 'handlebars';
 
-
 import CitationEvents from './events';
 import {
   InsertCitationModal,
@@ -33,6 +32,13 @@ import {
   IIndexable,
   Library,
 } from './types';
+import {
+  expandSource,
+  formatFor,
+  LoadedSource,
+  mergeSources,
+  parseSourceLines,
+} from './sources';
 import {
   DISALLOWED_FILENAME_CHARACTERS_RE,
   Notifier,
@@ -55,6 +61,10 @@ export default class CitationPlugin extends Plugin {
   });
 
   events = new CitationEvents();
+
+  private watcher: chokidar.FSWatcher | null = null;
+  private loading: Promise<Library> | null = null;
+  private reloadAgain = false;
 
   loadErrorNotifier = new Notifier(
     'Unable to load citations. Please update Citations plugin settings.',
@@ -80,6 +90,7 @@ export default class CitationPlugin extends Plugin {
     const toLoad = [
       'citationExportPath',
       'citationExportFormat',
+      'citationExportPathsExtra',
       'literatureNoteTitleTemplate',
       'literatureNoteFolder',
       'literatureNoteContentTemplate',
@@ -103,35 +114,16 @@ export default class CitationPlugin extends Plugin {
 
   async init(): Promise<void> {
     if (this.settings.citationExportPath) {
-      // Load library for the first time
+      // Load library for the first time, and refresh whenever a database changes
       this.loadLibrary();
-
-      // Set up a watcher to refresh whenever the export is updated
-      try {
-        // Wait until files are finished being written before going ahead with
-        // the refresh -- here, we request that `change` events be accumulated
-        // until nothing shows up for 500 ms
-        // TODO magic number
-        const watchOptions = {
-          awaitWriteFinish: {
-            stabilityThreshold: 500,
-          },
-        };
-
-        chokidar
-          .watch(
-            this.resolveLibraryPath(this.settings.citationExportPath),
-            watchOptions,
-          )
-          .on('change', () => {
-            this.loadLibrary();
-          });
-      } catch {
-        this.loadErrorNotifier.show();
-      }
+      this.watchSources();
     } else {
       // TODO show warning?
     }
+    this.register(() => {
+      this.watcher?.close();
+      this.watcher = null;
+    });
 
     this.addCommand({
       id: 'open-literature-note',
@@ -195,77 +187,138 @@ export default class CitationPlugin extends Plugin {
     return path.resolve(vaultRoot, rawPath);
   }
 
-  async loadLibrary(): Promise<Library> {
-    console.debug('Citation plugin: Reloading library');
-    if (this.settings.citationExportPath) {
-      const filePath = this.resolveLibraryPath(
-        this.settings.citationExportPath,
-      );
+  /** The main database path and the additional ones (paths or globs), resolved. */
+  sourcePatterns(): string[] {
+    const main = this.settings.citationExportPath;
+    if (!main) return [];
+    return [
+      main,
+      ...parseSourceLines(this.settings.citationExportPathsExtra),
+    ].map((p) => this.resolveLibraryPath(p));
+  }
 
-      // Unload current library.
-      this.events.trigger('library-load-start');
-      this.library = null;
+  /** The database files to read, main first, globs expanded, without repeats. */
+  sourceFiles(): string[] {
+    const files: string[] = [];
+    for (const p of this.sourcePatterns()) {
+      for (const f of expandSource(p)) if (!files.includes(f)) files.push(f);
+    }
+    return files;
+  }
 
-      return FileSystemAdapter.readLocalFile(filePath)
-        .then((buffer) => {
-          // If there is a remaining error message, hide it
-          this.loadErrorNotifier.hide();
-
-          // Decode file as UTF-8.
-          const dataView = new DataView(buffer);
-          const decoder = new TextDecoder('utf8');
-          const value = decoder.decode(dataView);
-
-          return this.loadWorker.post({
-            databaseRaw: value,
-            databaseType: this.settings.citationExportFormat,
-          });
+  /**
+   * (Re)start the watcher over every database path and glob: a changed, added
+   * or removed file reloads the library. Called again when the settings change.
+   */
+  watchSources(): void {
+    this.watcher?.close();
+    this.watcher = null;
+    const patterns = this.sourcePatterns();
+    if (!patterns.length) return;
+    try {
+      // Wait until files are finished being written before going ahead with
+      // the refresh: `change` events are accumulated until nothing shows up
+      // for 500 ms.
+      this.watcher = chokidar
+        .watch(patterns, {
+          ignoreInitial: true,
+          awaitWriteFinish: { stabilityThreshold: 500 },
         })
-        .then((entries: EntryData[]) => {
-          let adapter: new (data: EntryData) => Entry;
-          let idKey: string;
-
-          switch (this.settings.citationExportFormat) {
-            case 'biblatex':
-              adapter = EntryBibLaTeXAdapter;
-              idKey = 'key';
-              break;
-            case 'csl-json':
-              adapter = EntryCSLAdapter;
-              idKey = 'id';
-              break;
+        .on('all', (event) => {
+          if (event === 'add' || event === 'change' || event === 'unlink') {
+            this.loadLibrary();
           }
-
-          this.library = new Library(
-            Object.fromEntries(
-              entries.map((e) => [(e as IIndexable)[idKey], new adapter(e)]),
-            ),
-          );
-          console.debug(
-            `Citation plugin: successfully loaded library with ${this.library.size} entries.`,
-          );
-
-          this.events.trigger('library-load-complete');
-
-          return this.library;
-        })
-        .catch((e) => {
-          if (e instanceof WorkerManagerBlocked) {
-            // Silently catch WorkerManager error, which will be thrown if the
-            // library is already being loaded
-            return;
-          }
-
-          console.error(e);
-          this.loadErrorNotifier.show();
-
-          return null;
         });
-    } else {
+    } catch {
+      this.loadErrorNotifier.show();
+    }
+  }
+
+  /**
+   * Load every database and merge them. A request while a load is running is
+   * not dropped: the library is loaded once more when the current load ends.
+   */
+  loadLibrary(): Promise<Library> {
+    if (this.loading) {
+      this.reloadAgain = true;
+      return this.loading;
+    }
+    this.loading = this.loadAllSources().finally(() => {
+      this.loading = null;
+      if (this.reloadAgain) {
+        this.reloadAgain = false;
+        this.loadLibrary();
+      }
+    });
+    return this.loading;
+  }
+
+  private async loadAllSources(): Promise<Library> {
+    console.debug('Citation plugin: Reloading library');
+    if (!this.settings.citationExportPath) {
       console.warn(
         'Citations plugin: citation export path is not set. Please update plugin settings.',
       );
+      return null;
     }
+
+    // Unload current library.
+    this.events.trigger('library-load-start');
+    this.library = null;
+
+    const files = this.sourceFiles();
+    const loaded: LoadedSource[] = [];
+    for (const [i, file] of files.entries()) {
+      try {
+        loaded.push({ source: file, entries: await this.loadSource(file) });
+      } catch (e) {
+        if (e instanceof WorkerManagerBlocked) return null;
+        if (i === 0) {
+          // The main database is required, as before.
+          console.error(e);
+          this.loadErrorNotifier.show();
+          return null;
+        }
+        // An additional database that fails is skipped, not fatal.
+        console.warn(`Citation plugin: could not load ${file}`, e);
+      }
+    }
+    // If there is a remaining error message, hide it
+    this.loadErrorNotifier.hide();
+
+    const { entries, duplicates } = mergeSources(loaded);
+    this.library = new Library(entries);
+    console.debug(
+      `Citation plugin: successfully loaded library with ${this.library.size} entries ` +
+        `from ${loaded.length} file(s)` +
+        (duplicates.length
+          ? `; ${
+              duplicates.length
+            } duplicate key(s) kept from the earlier file: ${duplicates
+              .slice(0, 10)
+              .join(', ')}`
+          : '.'),
+    );
+    this.events.trigger('library-load-complete');
+    return this.library;
+  }
+
+  /** One database file, parsed on the worker thread, as entries. */
+  private async loadSource(filePath: string): Promise<Entry[]> {
+    const buffer = await FileSystemAdapter.readLocalFile(filePath);
+    // Decode file as UTF-8.
+    const value = new TextDecoder('utf8').decode(new DataView(buffer));
+    const format = formatFor(filePath, this.settings.citationExportFormat);
+    const raw: EntryData[] = await this.loadWorker.post({
+      databaseRaw: value,
+      databaseType: format,
+    });
+    const adapter: new (data: EntryData) => Entry =
+      format === 'biblatex' ? EntryBibLaTeXAdapter : EntryCSLAdapter;
+    const idKey = format === 'biblatex' ? 'key' : 'id';
+    return raw
+      .filter((e) => (e as IIndexable)[idKey] != null)
+      .map((e) => new adapter(e));
   }
 
   /**

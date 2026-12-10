@@ -130,6 +130,12 @@ export abstract class Entry {
    */
   public abstract id: string;
 
+  /**
+   * Absolute path of the database file this entry was loaded from (set when
+   * several databases are merged; see sources.ts).
+   */
+  public source?: string;
+
   public abstract type: string;
 
   public abstract abstract?: string;

@@ -112,3 +112,12 @@
   width: 100%;
   min-height: 10em;
 }
+
+.zoteroSource {
+  font-size: 0.8em;
+  color: var(--text-faint);
+  margin-left: 0.5em;
+}
+.zoteroSource::before {
+  content: '· ';
+}

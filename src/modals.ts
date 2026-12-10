@@ -114,6 +114,14 @@ class SearchModal extends FuzzySuggestModal<Entry> {
       cls: 'zoteroTitle',
     });
     container.createEl('span', { cls: 'zoteroCitekey', text: entry.id });
+    // Entries from an additional database show which file they come from.
+    const main = this.plugin.sourcePatterns()[0];
+    if (entry.source && entry.source !== main) {
+      container.createEl('span', {
+        cls: 'zoteroSource',
+        text: entry.source.split(/[\\/]/).pop(),
+      });
+    }
 
     const authorsCls = entry.authorString
       ? 'zoteroAuthors'
